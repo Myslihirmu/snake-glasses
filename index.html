@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <!-- MRBD wants the scale locked so the display doesn't try to zoom -->
+  <meta name="viewport" content="width=600, height=600, initial-scale=1.0, user-scalable=no">
+  <!-- These two tags are what flag the page as glasses-compatible to the runtime -->
+  <meta name="description" content="A minimal Snake game test build for Meta Ray-Ban Display glasses.">
+  <meta name="mrbd-web-app-capable" content="yes">
+  <title>Snake — MRBD test</title>
+  <style>
+    /* The glasses render a fixed 600x600 surface. Lock the body to it and kill
+       scrolling, because there is no scroll input on the device anyway. */
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 600px;
+      height: 600px;
+      overflow: hidden;
+      background: #000;        /* pure black => transparent on the additive display */
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    /* Center the canvas when you open this in a normal desktop browser for
+       fast iteration. On the glasses the viewport IS 600x600 so this is a no-op. */
+    body { display: flex; align-items: center; justify-content: center; }
+    canvas { display: block; }
+  </style>
+</head>
+<body>
+  <canvas id="game" width="600" height="600"></canvas>
+
+  <script>
+  (function () {
+    "use strict";
+
+    // ---- Configuration ----------------------------------------------------
+    // 600 / 30 = a 20x20 grid. Bigger cells = chunkier, easier to read on a
+    // small monocular display than a fine grid would be.
+    const SIZE = 600;
+    const CELL = 30;
+    const COLS = SIZE / CELL;          // 20
+    const ROWS = SIZE / CELL;          // 20
+    const START_TICK_MS = 150;         // movement speed; lower = faster
+    const MIN_TICK_MS = 70;            // speed cap so it stays playable
+    const SPEEDUP_PER_FOOD = 4;        // shave a few ms off each time you eat
+
+    // Colors chosen for an ADDITIVE display: black disappears, bright saturated
+    // colors are the only thing the wearer actually sees. Avoid large bright
+    // fills (glare) — Snake is all small cells, so we're fine.
+    const COL_SNAKE_HEAD = "#00ffa3";
+    const COL_SNAKE_BODY = "#00b874";
+    const COL_FOOD       = "#ffcc00";
+    const COL_FRAME      = "rgba(0, 212, 255, 0.35)"; // dim cyan play-area frame
+    const COL_TEXT       = "#00d4ff";
+
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");
+
+    // ---- Game state -------------------------------------------------------
+    // States: 'ready' (press Enter to start), 'playing', 'gameover'.
+    let state = "ready";
+    let snake, dir, nextDir, food, score, tickMs, acc, lastTime;
+
+    let highScore = 0;
+    try { highScore = parseInt(localStorage.getItem("snakeHighScore") || "0", 10) || 0; }
+    catch (e) { highScore = 0; } // localStorage can throw in some sandboxes; degrade gracefully
+
+    function reset() {
+      // Start as a length-3 snake in the middle, heading right.
+      const cx = Math.floor(COLS / 2);
+      const cy = Math.floor(ROWS / 2);
+      snake = [ {x: cx,   y: cy}, {x: cx-1, y: cy}, {x: cx-2, y: cy} ];
+      dir = {x: 1, y: 0};
+      nextDir = {x: 1, y: 0};
+      score = 0;
+      tickMs = START_TICK_MS;
+      acc = 0;
+      placeFood();
+    }
+
+    function placeFood() {
+      // Pick a random empty cell. Rejection-sampling is fine on a 400-cell grid.
+      let cell;
+      do {
+        cell = { x: (Math.random() * COLS) | 0, y: (Math.random() * ROWS) | 0 };
+      } while (snake.some(s => s.x === cell.x && s.y === cell.y));
+      food = cell;
+    }
+
+    // ---- Input ------------------------------------------------------------
+    // The glasses translate Neural Band / touch-strip gestures into exactly
+    // these keyboard events. On desktop the arrow keys map 1:1, so the same
+    // code tests faithfully in a browser.
+    function setDir(x, y) {
+      // Reject a 180° reversal — you can't fold the snake back on itself.
+      if (x === -dir.x && y === -dir.y) return;
+      nextDir = {x, y};
+    }
+
+    document.addEventListener("keydown", function (e) {
+      switch (e.key) {
+        case "ArrowUp":    setDir(0, -1); break;
+        case "ArrowDown":  setDir(0,  1); break;
+        case "ArrowLeft":  setDir(-1, 0); break;
+        case "ArrowRight": setDir(1,  0); break;
+        case "Enter":
+          if (state === "ready" || state === "gameover") {
+            reset();
+            state = "playing";
+            lastTime = performance.now();
+          }
+          break;
+        default:
+          return; // don't swallow keys we don't use
+      }
+      e.preventDefault(); // stop arrows from scrolling the page on desktop
+    });
+
+    // ---- Update -----------------------------------------------------------
+    function step() {
+      dir = nextDir; // commit the buffered direction once per tick
+
+      const head = snake[0];
+      const nx = head.x + dir.x;
+      const ny = head.y + dir.y;
+
+      // Wall collision = death. (Easy variant: wrap around instead.)
+      if (nx < 0 || nx >= COLS || ny < 0 || ny >= ROWS) { die(); return; }
+      // Self collision = death.
+      if (snake.some(s => s.x === nx && s.y === ny)) { die(); return; }
+
+      snake.unshift({x: nx, y: ny}); // grow at the head
+
+      if (nx === food.x && ny === food.y) {
+        score += 1;
+        tickMs = Math.max(MIN_TICK_MS, tickMs - SPEEDUP_PER_FOOD);
+        placeFood();
+        // note: we DON'T pop the tail, so the snake gets one longer
+      } else {
+        snake.pop(); // normal move: drop the tail so length stays constant
+      }
+    }
+
+    function die() {
+      state = "gameover";
+      if (score > highScore) {
+        highScore = score;
+        try { localStorage.setItem("snakeHighScore", String(highScore)); } catch (e) {}
+      }
+    }
+
+    // ---- Render -----------------------------------------------------------
+    function draw() {
+      // Clear to black — on the glasses this is literally clearing to transparent.
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, SIZE, SIZE);
+
+      // Dim frame so the wearer can see the play-area bounds against the world.
+      ctx.strokeStyle = COL_FRAME;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(1, 1, SIZE - 2, SIZE - 2);
+
+      if (state === "playing" || state === "gameover") {
+        // Food
+        ctx.fillStyle = COL_FOOD;
+        roundCell(food.x, food.y);
+
+        // Snake — head a brighter shade than the body for orientation.
+        for (let i = 0; i < snake.length; i++) {
+          ctx.fillStyle = (i === 0) ? COL_SNAKE_HEAD : COL_SNAKE_BODY;
+          roundCell(snake[i].x, snake[i].y);
+        }
+
+        // Score, top-left, well above the 16px minimum.
+        ctx.fillStyle = COL_TEXT;
+        ctx.font = "26px system-ui, sans-serif";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillText("Score " + score, 16, 14);
+        ctx.textAlign = "right";
+        ctx.fillText("Best " + highScore, SIZE - 16, 14);
+      }
+
+      if (state === "ready")    overlay("SNAKE", "Press Enter to start", "Arrows to steer");
+      if (state === "gameover") overlay("GAME OVER", "Score " + score, "Press Enter to retry");
+    }
+
+    function roundCell(cx, cy) {
+      // A small gap inside each cell makes segments visually distinct.
+      const pad = 3;
+      const r = 6;
+      const x = cx * CELL + pad;
+      const y = cy * CELL + pad;
+      const w = CELL - pad * 2;
+      const h = CELL - pad * 2;
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + w, y,     x + w, y + h, r);
+      ctx.arcTo(x + w, y + h, x,     y + h, r);
+      ctx.arcTo(x,     y + h, x,     y,     r);
+      ctx.arcTo(x,     y,     x + w, y,     r);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    function overlay(title, line1, line2) {
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+
+      ctx.fillStyle = COL_SNAKE_HEAD;
+      ctx.font = "bold 56px system-ui, sans-serif";
+      ctx.fillText(title, SIZE / 2, SIZE / 2 - 50);
+
+      ctx.fillStyle = COL_TEXT;
+      ctx.font = "30px system-ui, sans-serif";
+      ctx.fillText(line1, SIZE / 2, SIZE / 2 + 10);
+
+      ctx.fillStyle = "#7fe9ff";
+      ctx.font = "24px system-ui, sans-serif";
+      ctx.fillText(line2, SIZE / 2, SIZE / 2 + 56);
+    }
+
+    // ---- Main loop --------------------------------------------------------
+    // Fixed-timestep accumulator: render every frame, but only advance the
+    // snake every tickMs. Keeps movement speed independent of frame rate.
+    function loop(now) {
+      if (state === "playing") {
+        const dt = now - lastTime;
+        lastTime = now;
+        acc += dt;
+        while (acc >= tickMs) {
+          step();
+          acc -= tickMs;
+          if (state !== "playing") break; // died mid-catchup
+        }
+      }
+      draw();
+      requestAnimationFrame(loop);
+    }
+
+    reset();
+    state = "ready";
+    requestAnimationFrame(loop);
+  })();
+  </script>
+</body>
+</html>
